@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#00BFA6" />
+  <title>Payment successful — STAT</title>
+  <link rel="stylesheet" href="assets/app.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="card success">
+      <div class="success-icon">✅</div>
+      <h2>Payment successful</h2>
+      <p class="muted" id="successMessage">
+        Your payment was received. Your subscription is being activated now.
+      </p>
+      <p class="muted small">
+        You can return to the STAT app. Activation usually takes a few seconds.
+      </p>
+
+      <a href="statapp:///payment-success" class="primary"
+         style="display: block; text-align: center; text-decoration: none; margin-top: 20px; padding: 15px 20px; background: #00BFA6; color: #fff; border-radius: 12px; font-weight: 700;">
+        Return to STAT
+      </a>
+
+      <p class="footer muted small" style="margin-top: 20px;">
+        If your subscription hasn't updated after 1 minute, pull-to-refresh in the app.
+      </p>
+    </div>
+  </div>
+
+  <script>
+    // Customise the message based on the flow
+    const params = new URLSearchParams(location.search);
+    const flow = params.get("flow") || "";
+    const msgEl = document.getElementById("successMessage");
+    if (flow.includes("subscription")) {
+      msgEl.textContent =
+        "Your subscription has been renewed. You can return to the STAT app.";
+    } else if (flow === "pill-guard-device") {
+      msgEl.textContent =
+        "Your Pill Guard device order is confirmed. We'll ship it in 5–7 business days.";
+    }
+  </script>
+</body>
+</html>

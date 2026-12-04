@@ -1,0 +1,1341 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =================================================================
+    // HELPERS
+    // =================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    // Whether the caller's user document exists. Used to guard every
+    // helper that would otherwise `get()` a doc that doesn't exist yet
+    // (e.g. during signup, before the users/{uid} profile is written).
+    function userDocExists() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(uid()));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(uid())).data;
+    }
+
+    // These three return safe defaults when the user doc is missing,
+    // instead of throwing and causing an entire rule expression to
+    // evaluate as deny.
+    function role() {
+      return userDocExists() && ('role' in userData().keys())
+        ? userData()['role']
+        : '';
+    }
+
+    function myClinicId() {
+      return userDocExists() && ('clinicId' in userData().keys())
+        ? userData()['clinicId']
+        : null;
+    }
+
+    function myOrgType() {
+      return userDocExists() && ('orgType' in userData().keys())
+        ? userData()['orgType']
+        : null;
+    }
+
+    function isAdmin()          { return role() == 'admin'; }
+    function isOwner()          { return role() == 'owner'; }
+    function isDoctor()         { return role() == 'doctor'; }
+    function isReceptionist()   { return role() == 'receptionist'; }
+    function isNurse()          { return role() == 'nurse'; }
+    function isLab()            { return role() == 'lab'; }
+    function isPatient()        { return role() == 'patient'; }
+
+    // Whether this user is licensed to record clinical data. Owners
+    // can also practise — the `canPractise` boolean on the user doc
+    // is the source of truth, not just the role string.
+    function canPractise() {
+      return userDocExists()
+        && ('canPractise' in userData().keys())
+        && userData()['canPractise'] == true;
+    }
+
+    // Anyone allowed to author clinical records (vitals, prescriptions,
+    // visits, lab orders). Replaces ad-hoc `isDoctor() || isNurse()`
+    // so owner-doctors (role='owner', canPractise=true) aren't locked out.
+    function isClinician() {
+      return isSignedIn()
+        && (role() in ['doctor', 'nurse']
+            || (role() == 'owner' && canPractise()));
+    }
+
+    function isStaff() {
+      return isSignedIn()
+        && role() in ['receptionist','doctor','nurse','lab','admin','owner'];
+    }
+
+    // "Clinic admin" = platform admin OR clinic owner.
+    // Kept for backward compatibility with existing rule text.
+    function isClinicAdmin() {
+      return isAdmin() || isOwner();
+    }
+
+    // Lab-side staff (lab user, or receptionist/owner tied to a lab org).
+    function isLabSide() {
+      return isSignedIn() && (
+        role() == 'lab'
+        || (role() == 'receptionist' && myOrgType() == 'lab')
+        || (role() == 'owner'       && myOrgType() == 'lab')
+      );
+    }
+
+    // Clinic-side receptionist (used for a few clinic-scoped writes).
+    function isClinicReceptionist() {
+      return isReceptionist() && myOrgType() != 'lab';
+    }
+
+    // -----------------------------------------------------------------
+    // canActOnOrg: THE central tenant-scope gate.
+    // -----------------------------------------------------------------
+    function canActOnOrg(ownerOrgId) {
+      return isSignedIn()
+        && (
+          isAdmin()
+          || (
+            myClinicId() != null
+            && myClinicId() == ownerOrgId
+          )
+        );
+    }
+
+    // Checks whether a clinic/lab is operationally active.
+// Missing active field is treated as active for older records.
+function isOrgActive(orgId) {
+  return orgId is string
+    && orgId.size() > 0
+    && exists(
+      /databases/$(database)/documents/clinics/$(orgId)
+    )
+    && (
+      !('active' in get(
+        /databases/$(database)/documents/clinics/$(orgId)
+      ).data.keys())
+      ||
+     get(
+        /databases/$(database)/documents/clinics/$(orgId)
+      ).data.active == true
+    );
+}
+
+    function onlyChanged(keys) {
+      return request.resource.data.diff(resource.data)
+               .affectedKeys().hasOnly(keys);
+    }
+
+    function ownsPatientDoc(patientDocId) {
+      return isSignedIn()
+        && get(/databases/$(database)/documents/patients/$(patientDocId))
+             .data.userId == uid();
+    }
+
+    // =================================================================
+    // USERS
+    // =================================================================
+    match /users/{userId} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && (
+          // Signup: a user creating their own profile. Cheapest check
+          // runs first — no doc reads, no helper calls that would fail
+          // for a brand-new user whose profile doesn't exist yet.
+          uid() == userId
+
+          // Platform admin creating any profile.
+          || isAdmin()
+
+          // Clinic admin creating a staff member.
+          || (
+            isClinicAdmin()
+            && request.resource.data.clinicId == myClinicId()
+            && request.resource.data.role in ['lab', 'receptionist']
+            && request.resource.data.active == true
+            && request.resource.data.keys().hasAll([
+                 'name', 'email', 'phone', 'role',
+                 'clinicId', 'orgType', 'active', 'createdByUid'
+               ])
+          )
+        );
+
+      allow update: if isSignedIn()
+        && (
+          isAdmin()
+          ||
+          (
+            uid() == userId
+            && !request.resource.data
+                  .diff(resource.data)
+                  .affectedKeys()
+                  .hasAny(['role', 'clinicId'])
+          )
+          ||
+          (
+            isClinicAdmin()
+            && resource.data.clinicId == myClinicId()
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && (
+          isAdmin()
+          || (isClinicAdmin() && resource.data.clinicId == myClinicId())
+        );
+
+      // Consent audit trail — append-only, owner-writable.
+      match /consent_records/{recordId} {
+        allow read: if isSignedIn()
+                    && (uid() == userId || isAdmin());
+        allow create: if isSignedIn() && uid() == userId;
+        allow update, delete: if false;
+      }
+    }
+
+    // =================================================================
+    // COUNTERS
+    // =================================================================
+    match /counters/{docId} {
+      allow read, write: if isStaff();
+    }
+
+    // =================================================================
+    // PATIENTS
+    // =================================================================
+    match /patients/{patientId} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || (isStaff() && resource.data.clinicId == myClinicId())
+          || isLabSide()
+          || resource.data.userId == uid()
+          || resource.data.email == request.auth.token.email
+          || (
+            'linkedPatientDocId' in userData().keys()
+            && userData().linkedPatientDocId == patientId
+          )
+        );
+
+      allow create: if isSignedIn()
+        && (
+          isAdmin()
+          || (isStaff() && request.resource.data.clinicId == myClinicId())
+          || request.resource.data.userId == uid()
+        );
+
+      allow update: if isSignedIn()
+        && (
+          isAdmin()
+          ||
+          (isStaff() && resource.data.clinicId == myClinicId())
+          ||
+          // Patient self-update of contact fields.
+          (
+            resource.data.userId == uid()
+            && onlyChanged([
+                 'fullName','phone','address','city','updatedAt',
+                 'linkedChemistIds'
+               ])
+          )
+          ||
+          // First signup: link userId + capture consent.
+          // The signup flow writes userId, appRegisteredAt, dateOfBirth
+          // *before* the consent gate, then the consent fields.
+          (
+            (!('userId' in resource.data.keys())
+              || resource.data.userId == null)
+            && resource.data.email == request.auth.token.email
+            && onlyChanged([
+                 'userId','appRegisteredAt','dateOfBirth',
+                 'consent_status','consent_version',
+                 'consent_accepted_purposes','consent_updated_at',
+                 'is_minor','guardian_name','guardian_relationship',
+                 'linkedChemistIds'
+               ])
+            && request.resource.data.userId == uid()
+          )
+          ||
+          // Already-linked patient updating consent only
+          // (withdrawal / re-grant via Privacy Settings).
+          (
+            resource.data.userId == uid()
+  && onlyChanged([
+       'consent_status','consent_version',
+       'consent_accepted_purposes','consent_updated_at',
+       'is_minor','guardian_name','guardian_relationship',
+       'date_of_birth'
+     ])
+)
+          ||
+          // Claim by linkedPatientDocId (existing behaviour).
+          (
+            'linkedPatientDocId' in userData().keys()
+            && userData().linkedPatientDocId == patientId
+            && onlyChanged([
+                 'userId','appRegisteredAt','updatedAt','linkedChemistIds'
+               ])
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && (
+          isAdmin()
+          || (isClinicAdmin() && resource.data.clinicId == myClinicId())
+        );
+
+      // Consent audit trail — append-only, owner-writable.
+      match /consent_records/{recordId} {
+        allow read: if isSignedIn()
+                    && (
+                      isAdmin()
+                      || (
+                        isStaff()
+                        && get(/databases/$(database)/documents/patients/$(patientId))
+                             .data.clinicId == myClinicId()
+                      )
+                      || get(/databases/$(database)/documents/patients/$(patientId))
+                           .data.userId == uid()
+                    );
+        allow create: if isSignedIn()
+                      && (
+                        get(/databases/$(database)/documents/patients/$(patientId))
+                          .data.userId == uid()
+                        || get(/databases/$(database)/documents/patients/$(patientId))
+                          .data.email == request.auth.token.email
+                      );
+        allow update, delete: if false;
+      }
+    }
+
+    // =================================================================
+    // APPOINTMENTS
+    // =================================================================
+    match /appointments/{id} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || ownsPatientDoc(resource.data.patientDocId)
+        );
+
+      allow create: if isSignedIn()
+  && (
+    isAdmin()
+    || (
+      isStaff()
+      && isOrgActive(request.resource.data.clinicId)
+    )
+  );
+
+      allow update: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          ||
+          (
+            ownsPatientDoc(resource.data.patientDocId)
+            && onlyChanged([
+                 'status','confirmedAt','declinedAt','declineReason',
+                 'cancelledAt','cancelledBy','cancelReason'
+               ])
+            && request.resource.data.status in
+                  ['confirmed','declined','cancelled']
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && (
+          isAdmin()
+          || (isClinicAdmin() && resource.data.clinicId == myClinicId())
+        );
+    }
+
+    // =================================================================
+    // APPOINTMENT REQUESTS
+    // =================================================================
+    match /appointmentRequests/{id} {
+      allow create: if isSignedIn()
+  && (
+    isAdmin()
+    || isStaff()
+    ||
+    (
+      ownsPatientDoc(request.resource.data.patientDocId)
+      && request.resource.data.status == 'pending'
+      && isOrgActive(request.resource.data.clinicId)
+    )
+  );
+
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || ownsPatientDoc(resource.data.patientDocId)
+        );
+
+      allow update: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          ||
+          (
+            ownsPatientDoc(resource.data.patientDocId)
+            && onlyChanged([
+                 'status','reviewedAt','reviewedByUid','rejectionReason'
+               ])
+            && request.resource.data.status == 'cancelled'
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && (
+          isAdmin()
+          || (isClinicAdmin() && resource.data.clinicId == myClinicId())
+        );
+    }
+
+    // =================================================================
+    // PATIENT DOCUMENTS
+    // =================================================================
+    match /patientDocuments/{id} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || ownsPatientDoc(resource.data.patientDocId)
+        );
+
+      allow create: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || ownsPatientDoc(request.resource.data.patientDocId)
+        );
+
+      allow update, delete: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || ownsPatientDoc(resource.data.patientDocId)
+        );
+    }
+
+    // =================================================================
+    // LAB ORDERS
+    // =================================================================
+       match /labOrders/{id} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || ownsPatientDoc(resource.data.patientDocId)
+          || resource.data.doctorDocId == uid()
+          || (
+            isStaff()
+            && 'clinicId' in resource.data
+            && resource.data.clinicId == myClinicId()
+          )
+          || (
+            isStaff()
+            && 'referringClinicId' in resource.data
+            && resource.data.referringClinicId != null
+            && resource.data.referringClinicId == myClinicId()
+          )
+          || (
+            isStaff()
+            && 'labClinicId' in resource.data
+            && resource.data.labClinicId == myClinicId()
+          )
+          // 👇 NEW — authorizes the clinic-wide query. No get() needed,
+          // so Firestore can prove it for every doc matching
+          // where('patientClinicId', ==, myClinicId()).
+          || (
+            isStaff()
+            && resource.data.patientClinicId is string
+            && resource.data.patientClinicId == myClinicId()
+          )
+          || (
+            isStaff()
+            && resource.data.patientDocId is string
+            && resource.data.patientDocId.size() > 0
+            && exists(
+                 /databases/$(database)/documents/patients/$(resource.data.patientDocId)
+               )
+            && get(
+                 /databases/$(database)/documents/patients/$(resource.data.patientDocId)
+               ).data.clinicId == myClinicId()
+          )
+          || resource.data.patientAuthUid == uid()
+        );
+        
+
+      allow create: if isSignedIn()
+        && (
+          isAdmin()
+          || isClinician()
+          || isReceptionist()
+          || isLab()
+          || (
+            request.resource.data.patientDocId is string
+            && request.resource.data.patientDocId.size() > 0
+            && ownsPatientDoc(request.resource.data.patientDocId)
+          )
+        );
+
+      allow update: if isSignedIn()
+        && (
+          isAdmin()
+          || isClinician()
+          || isReceptionist()
+          || isLab()
+          || isOwner()
+          ||
+          (
+            resource.data.patientAuthUid == null
+            && onlyChanged(['patientAuthUid'])
+            && request.resource.data.patientAuthUid == uid()
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && (
+          isAdmin()
+          || (isClinicAdmin() && resource.data.labClinicId == myClinicId())
+        );
+    }
+
+    // =================================================================
+    // CONSULTATIONS
+    // =================================================================
+    match /consultations/{consultationId} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || resource == null
+          || resource.data.doctorDocId == uid()
+          || (
+            resource.data.keys().hasAny(['patientDocId'])
+            && ownsPatientDoc(resource.data.patientDocId)
+          )
+        );
+
+      allow create, update: if isSignedIn()
+        && (
+          isAdmin()
+          ||
+          (
+            request.resource.data.doctorDocId == uid()
+            && canActOnOrg(request.resource.data.clinicId)
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // =================================================================
+    // INVOICES
+    // =================================================================
+    match /invoices/{id} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || ownsPatientDoc(resource.data.patientDocId)
+        );
+
+      allow create, update: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+        );
+
+      allow delete: if isSignedIn()
+        && (
+          isAdmin()
+          || (isClinicAdmin() && resource.data.clinicId == myClinicId())
+        );
+    }
+
+    // =================================================================
+    // VITALS
+    // =================================================================
+    match /vitals/{vitalId} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || ownsPatientDoc(resource.data.patientDocId)
+        );
+
+      allow create: if isSignedIn()
+        && (
+          isAdmin()
+          ||
+          (
+            isClinician()
+            && request.resource.data.recordedByUid == uid()
+            && canActOnOrg(request.resource.data.clinicId)
+            && request.resource.data.recordedAt == request.time
+            && request.resource.data.keys().hasAll([
+                 'patientDocId','patientId','doctorDocId','doctorName',
+                 'clinicId','clinicCode','appointmentDocId',
+                 'recordedByUid','recordedByName','recordedAt'
+               ])
+          )
+        );
+
+      allow update, delete: if false;
+    }
+
+    // =================================================================
+    // STAFF ATTENDANCE
+    // =================================================================
+    match /staffAttendance/{id} {
+      allow read, write: if isStaff();
+    }
+
+    // =================================================================
+    // CLINICS & LABS
+    // =================================================================
+    match /clinics/{clinicId} {
+      allow read: if isSignedIn();
+
+      allow create, delete: if isAdmin();
+
+      allow update: if isSignedIn()
+        && (
+          isAdmin()
+          || (isClinicReceptionist() && canActOnOrg(clinicId))
+          || (isOwner() && canActOnOrg(clinicId))
+          ||
+          (
+            resource.data.ownerEmail == request.auth.token.email
+            && onlyChanged(['ownerUserId', 'ownerClaimedAt', 'updatedAt'])
+          )
+        );
+
+      match /linkedLabs/{labClinicId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isAdmin();
+      }
+
+      match /linkedClinics/{otherClinicId} {
+        allow read: if isSignedIn();
+        allow create, update, delete: if isAdmin();
+      }
+
+      match /patients/{patientId} {
+        allow read: if isSignedIn()
+          && (
+            isAdmin()
+            || (isStaff() && canActOnOrg(clinicId))
+            || isLabSide()
+          );
+
+        allow create: if isSignedIn()
+          && (
+            isAdmin()
+            || (isStaff() && canActOnOrg(clinicId))
+          );
+
+        allow update: if isSignedIn()
+          && (
+            isAdmin()
+            || (isStaff() && canActOnOrg(clinicId))
+          );
+
+        allow delete: if isSignedIn()
+          && (
+            isAdmin()
+            || (isClinicAdmin() && canActOnOrg(clinicId))
+          );
+      }
+
+      match /visits/{visitId} {
+        allow read: if isSignedIn()
+          && (
+            isAdmin()
+            || (isStaff() && canActOnOrg(clinicId))
+            || isLabSide()
+          );
+
+        allow create: if isSignedIn()
+        && (
+          isAdmin()
+          ||
+          (
+            (isClinician() || isReceptionist())
+              && canActOnOrg(clinicId)
+            )
+          );
+
+        allow update: if isSignedIn()
+          && (
+            isAdmin()
+            || (
+              (isDoctor() || isNurse() || isReceptionist() || isOwner())
+              && canActOnOrg(clinicId)
+            )
+          );
+
+        allow delete: if isSignedIn()
+          && (
+            isAdmin()
+            || (isClinicAdmin() && canActOnOrg(clinicId))
+          );
+      }
+
+      match /prescriptions/{rxId} {
+        allow read: if isSignedIn()
+          && (
+            isAdmin()
+            || (isStaff() && canActOnOrg(clinicId))
+          );
+
+        allow create: if isSignedIn()
+        && (
+          isAdmin()
+          ||
+          (
+            isClinician()
+              && canActOnOrg(clinicId)
+            )
+          );
+
+        allow update: if isSignedIn()
+          && (
+            isAdmin()
+            || (
+              (isDoctor() || isNurse() || isOwner())
+              && canActOnOrg(clinicId)
+            )
+          );
+
+        allow delete: if isSignedIn()
+          && (
+            isAdmin()
+            || (isClinicAdmin() && canActOnOrg(clinicId))
+          );
+      }
+
+      match /labTests/{testId} {
+        allow read: if isSignedIn();
+
+        allow create: if isSignedIn()
+          && (
+            isAdmin()
+            || ((isClinicAdmin() || isLab()) && canActOnOrg(clinicId))
+          )
+          && !request.resource.data.keys().hasAny([
+               'code', 'name', 'category', 'sampleType',
+               'fastingRequired', 'loincCode'
+             ])
+          && (
+            (
+              request.resource.data.isLocal == false
+              && request.resource.data.testId is string
+              && request.resource.data.testId.size() > 0
+              && exists(
+                   /databases/$(database)/documents/tests/$(request.resource.data.testId)
+                 )
+            )
+            ||
+            (
+              request.resource.data.isLocal == true
+              && (!('testId' in request.resource.data.keys())
+                  || request.resource.data.testId == null)
+              && request.resource.data.localCode is string
+              && request.resource.data.localCode.matches('^[A-Z0-9_]{2,12}$')
+              && request.resource.data.localName is string
+              && request.resource.data.localName.size() >= 3
+            )
+          )
+          && (
+            (
+              request.resource.data.mrp is number
+              && request.resource.data.mrp > 0
+              && request.resource.data.offerPrice is number
+              && request.resource.data.offerPrice > 0
+              && request.resource.data.offerPrice <= request.resource.data.mrp
+            )
+            ||
+            (
+              request.resource.data.mrp == null
+              && request.resource.data.offerPrice == null
+              && request.resource.data.active == false
+            )
+          );
+
+        allow update: if isSignedIn()
+          && (
+            isAdmin()
+            || (isClinicAdmin() && canActOnOrg(clinicId))
+            || (isLab() && canActOnOrg(clinicId))
+          )
+          && (
+            !('testId' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.testId == resource.data.testId
+          )
+          && (
+            !('isLocal' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.isLocal == resource.data.isLocal
+          )
+          && !request.resource.data
+                .diff(resource.data)
+                .affectedKeys()
+                .hasAny(['code', 'name', 'category', 'sampleType',
+                         'fastingRequired', 'loincCode'])
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['mrp', 'offerPrice'])
+            ||
+            (request.resource.data.mrp is number
+              && request.resource.data.mrp > 0
+              && request.resource.data.offerPrice is number
+              && request.resource.data.offerPrice > 0
+              && request.resource.data.offerPrice <= request.resource.data.mrp)
+          );
+
+        allow delete: if isSignedIn()
+          && (
+            isAdmin()
+            || ((isClinicAdmin() || isLab()) && canActOnOrg(clinicId))
+          );
+      }
+
+      match /labPackages/{packageId} {
+        allow read: if isSignedIn();
+
+        allow create: if isSignedIn()
+          && (
+            isAdmin()
+            || ((isClinicAdmin() || isLab()) && canActOnOrg(clinicId))
+          )
+          && request.resource.data.keys().hasAll([
+               'name', 'includedTestOfferingIds', 'active', 'createdByUid'
+             ])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() >= 3
+          && request.resource.data.includedTestOfferingIds is list
+          && request.resource.data.includedTestOfferingIds.size() > 0
+          && !request.resource.data.keys().hasAny(['mrp', 'offerPrice']);
+
+        allow update: if isSignedIn()
+          && (
+            isAdmin()
+            || ((isClinicAdmin() || isLab()) && canActOnOrg(clinicId))
+          )
+          && (
+            isAdmin()
+            || !request.resource.data
+                  .diff(resource.data)
+                  .affectedKeys()
+                  .hasAny(['mrp', 'offerPrice'])
+          );
+
+        allow delete: if isSignedIn()
+          && (
+            isAdmin()
+            || ((isClinicAdmin() || isLab()) && canActOnOrg(clinicId))
+          );
+      }
+
+      match /catalog/{docId} {
+        allow read: if isSignedIn();
+        allow write: if isSignedIn()
+          && (
+            isAdmin()
+            || ((isClinicAdmin() || isLab()) && canActOnOrg(clinicId))
+          );
+      }
+
+      match /departments/{deptId} {
+        allow read: if isSignedIn();
+        allow write: if isSignedIn()
+          && (
+            isAdmin()
+            || (isClinicAdmin() && canActOnOrg(clinicId))
+            || (isLab() && canActOnOrg(clinicId))
+          );
+      }
+    }
+
+    // =================================================================
+    // INVITES
+    // =================================================================
+    match /invites/{inviteId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn();
+    }
+
+    // =================================================================
+    // OTP
+    // =================================================================
+    match /otpRateLimits/{id} {
+      allow read, write: if isSignedIn();
+    }
+    match /otpSessions/{id} {
+      allow read, write: if isSignedIn();
+    }
+
+    // =================================================================
+    // AUDIT LOGS
+    // =================================================================
+    match /auditLogs/{id} {
+      allow read: if isSignedIn() && (isAdmin() || isStaff());
+      allow write: if false;
+    }
+
+    // =================================================================
+    // CANONICAL TEST DICTIONARY
+    // =================================================================
+    match /tests/{testId} {
+      allow read: if isSignedIn();
+
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasAll([
+             'code', 'name', 'codeLower', 'nameLower',
+             'category', 'sampleType', 'fastingRequired',
+             'active', 'createdByUid'
+           ])
+        && request.resource.data.code is string
+        && request.resource.data.code.size() >= 2
+        && request.resource.data.code.size() <= 30
+        && request.resource.data.code.matches(
+             '^[A-Z0-9][A-Z0-9 _\\-/:.#&+()]{0,28}[A-Z0-9]$'
+           )
+        && request.resource.data.category in [
+             'haematology', 'biochemistry', 'clinicalPathology', 'parasitology',
+             'serology', 'immunology', 'microbiology',
+             'endocrinology', 'tumourMarkers', 'cytology',
+             'histopathology', 'molecular', 'other'
+           ]
+        && request.resource.data.sampleType in [
+             'blood', 'serum', 'plasma', 'urine', 'stool',
+             'sputum', 'swab', 'csf', 'tissue', 'semen', 'other'
+           ]
+        && !request.resource.data.keys().hasAny(['mrp', 'offerPrice']);
+
+      allow update: if isAdmin()
+        && request.resource.data.code == resource.data.code
+        && !request.resource.data
+              .diff(resource.data)
+              .affectedKeys()
+              .hasAny(['mrp', 'offerPrice']);
+
+      allow delete: if isAdmin();
+    }
+
+    // =================================================================
+    // LAB CUSTOMERS
+    // =================================================================
+    match /labCustomers/{customerId} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || (
+            isStaff()
+            && (
+              resource == null
+              || resource.data.labClinicId == myClinicId()
+              || resource.data.sourceClinicId == myClinicId()
+            )
+          )
+          || (resource != null
+              && resource.data.linkedUserUid == uid())
+        );
+
+      allow list: if isSignedIn()
+        && request.query.limit > 0
+        && request.query.limit <= 500;
+
+      allow create: if isSignedIn()
+        && (
+          isAdmin()
+          || (
+            isStaff()
+            && (
+              canActOnOrg(request.resource.data.labClinicId)
+              || canActOnOrg(request.resource.data.sourceClinicId)
+            )
+          )
+        )
+        && request.resource.data.source in ['clinic_linked', 'direct']
+        && request.resource.data.displayPatientId is string
+        && request.resource.data.fullName is string;
+
+      allow update: if isSignedIn()
+        && (
+          isAdmin()
+          ||
+          (
+            isStaff()
+            && (
+              canActOnOrg(resource.data.labClinicId)
+              || canActOnOrg(resource.data.sourceClinicId)
+            )
+          )
+          ||
+          // First signup: link + capture consent (email must match).
+          (
+            (!('linkedUserUid' in resource.data.keys())
+              || resource.data.linkedUserUid == null)
+            && resource.data.active == true
+            && resource.data.email == request.auth.token.email
+            && onlyChanged([
+                 'linkedUserUid','linkedAt',
+                 'consent_status','consent_version',
+                 'consent_accepted_purposes','consent_updated_at',
+                 'is_minor','guardian_name','guardian_relationship',
+                 'date_of_birth'
+               ])
+            && request.resource.data.linkedUserUid == uid()
+          )
+          ||
+          // Already-linked patient updating consent (withdrawal / re-grant).
+          (
+           resource.data.userId == uid()
+  && onlyChanged([
+       'consent_status','consent_version',
+       'consent_accepted_purposes','consent_updated_at',
+       'is_minor','guardian_name','guardian_relationship',
+       'date_of_birth'
+     ])
+)
+        );
+
+      allow delete: if isSignedIn()
+        && (
+          isAdmin()
+          || (isClinicAdmin() && canActOnOrg(resource.data.labClinicId))
+          || (isClinicAdmin() && canActOnOrg(resource.data.sourceClinicId))
+        );
+
+      // Consent audit trail — append-only, owner-writable.
+      match /consent_records/{recordId} {
+        allow read: if isSignedIn()
+                    && (
+                      isAdmin()
+                      || get(/databases/$(database)/documents/labCustomers/$(customerId))
+                           .data.linkedUserUid == uid()
+                    );
+        allow create: if isSignedIn()
+                      && (
+                        get(/databases/$(database)/documents/labCustomers/$(customerId))
+                          .data.linkedUserUid == uid()
+                        || get(/databases/$(database)/documents/labCustomers/$(customerId))
+                          .data.email == request.auth.token.email
+                      );
+        allow update, delete: if false;
+      }
+    }
+
+    // =================================================================
+    // CHEMISTS
+    // =================================================================
+    match /chemists/{chemistId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // =================================================================
+    // PRESCRIPTION ORDERS
+    // =================================================================
+    match /prescriptionOrders/{orderId} {
+      allow read: if isSignedIn()
+        && (
+          isAdmin()
+          || isStaff()
+          || (
+            resource != null
+            && (
+              ('patientDocId' in resource.data.keys()
+                && 'linkedPatientDocId' in userData().keys()
+                && resource.data.patientDocId == userData().linkedPatientDocId)
+              ||
+              ('chemistDocId' in resource.data.keys()
+                && 'linkedChemistDocId' in userData().keys()
+                && resource.data.chemistDocId == userData().linkedChemistDocId)
+            )
+          )
+        );
+
+      allow create: if isSignedIn()
+        && 'linkedPatientDocId' in userData().keys()
+        && request.resource.data.patientDocId == userData().linkedPatientDocId;
+
+      allow update: if isSignedIn()
+        && (
+          isAdmin()
+          || (
+            resource != null
+            && (
+              ('patientDocId' in resource.data.keys()
+                && 'linkedPatientDocId' in userData().keys()
+                && resource.data.patientDocId == userData().linkedPatientDocId)
+              ||
+              ('chemistDocId' in resource.data.keys()
+                && 'linkedChemistDocId' in userData().keys()
+                && resource.data.chemistDocId == userData().linkedChemistDocId)
+            )
+          )
+        );
+
+      allow delete: if isAdmin();
+    }
+
+    // =================================================================
+    // ADS (sponsored offers)
+    // =================================================================
+    match /ads/{adId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /ads/{adId}/{filename} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    match /ad_events/{eventId} {
+      allow create: if isSignedIn();
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /adPayments/{paymentId} {
+      allow create, update: if isAdmin();
+
+      allow read: if isAdmin()
+                  || (request.auth != null
+                      && resource.data.labClinicId is string
+                      && exists(/databases/$(database)/documents/clinics/$(resource.data.labClinicId))
+                      && get(/databases/$(database)/documents/clinics/$(resource.data.labClinicId)).data.ownerUserId == request.auth.uid);
+
+      allow delete: if false;
+    }
+
+    // =================================================================
+// PILL REMINDERS
+//
+// Data is patient-owned but readable by clinic staff for care
+// coordination. Only the patient (or an admin) can create schedules.
+// Doses are created by the app (patient) or by Cloud Functions (admin
+// SDK bypasses rules). Patients can only update the confirmation
+// fields on their own doses; escalation metadata is written by the
+// Cloud Function.
+// =================================================================
+
+match /pillSchedules/{scheduleId} {
+  allow read: if isSignedIn()
+              && (
+                isAdmin()
+                || resource.data.patientAuthUid == uid()
+                || (isStaff() && resource.data.clinicId == myClinicId())
+              );
+
+  allow create: if isSignedIn()
+                && request.resource.data.patientAuthUid == uid()
+                && request.resource.data.patientDocId is string
+                && request.resource.data.patientDocId.size() > 0
+                && request.resource.data.medicationName is string
+                && request.resource.data.medicationName.size() > 0
+                && request.resource.data.times is list
+                && request.resource.data.times.size() > 0
+                && request.resource.data.active == true;
+
+  allow update, delete: if isSignedIn()
+                        && (
+                          isAdmin()
+                          || resource.data.patientAuthUid == uid()
+                        );
+}
+
+match /pillDoses/{doseId} {
+  allow read: if isSignedIn()
+              && (
+                isAdmin()
+                || resource.data.patientAuthUid == uid()
+                || (isStaff() && resource.data.patientDocId is string)
+              );
+
+  allow create: if isSignedIn()
+                && request.resource.data.patientAuthUid == uid()
+                && request.resource.data.scheduleId is string
+                && request.resource.data.scheduleId.size() > 0
+                && request.resource.data.status == 'pending';
+
+  allow update: if isSignedIn()
+                && (
+                  isAdmin()
+                  || (
+                    resource.data.patientAuthUid == uid()
+                    && request.resource.data.diff(resource.data)
+                         .affectedKeys()
+                         .hasOnly([
+                           'status', 'confirmedBy', 'confirmedAt', 'notes'
+                         ])
+                  )
+                );
+
+  allow delete: if isAdmin();
+}
+
+match /emergencyContacts/{contactId} {
+  allow read: if isSignedIn()
+              && (
+                isAdmin()
+                || resource.data.patientAuthUid == uid()
+                || (isStaff() && resource.data.clinicId == myClinicId())
+              );
+
+  allow create: if isSignedIn()
+                && request.resource.data.patientAuthUid == uid()
+                && request.resource.data.patientDocId is string
+                && request.resource.data.patientDocId.size() > 0
+                && request.resource.data.name is string
+                && request.resource.data.name.size() > 0
+                && request.resource.data.phone is string
+                && request.resource.data.phone.size() >= 8
+                && request.resource.data.consentGivenAt != null;
+
+  allow update: if isSignedIn()
+                && (
+                  isAdmin()
+                  || resource.data.patientAuthUid == uid()
+                );
+
+  allow delete: if isSignedIn()
+                && (
+                  isAdmin()
+                  || resource.data.patientAuthUid == uid()
+                );
+}
+
+match /emergencyNotifications/{id} {
+  allow read: if isSignedIn()
+              && (
+                isAdmin()
+                || resource.data.patientAuthUid == uid()
+              );
+
+  // The patient's own app may create a *test* SMS record for
+  // themselves. Missed-dose notifications (type: "missed_dose") are
+  // written only by the escalateMissedDoses Cloud Function, which
+  // uses the admin SDK and bypasses these rules entirely.
+  allow create: if isSignedIn()
+                && request.resource.data.patientAuthUid == uid()
+                && request.resource.data.type == 'test'
+                && request.resource.data.status == 'pending';
+
+  // Status transitions (pending → sent / failed) happen only on the
+  // Cloud Function side. No client update or delete.
+  allow update, delete: if false;
+}
+
+
+// =================================================================
+// PILL GUARD DEVICE (future)
+//
+// Devices are paired to a patient. The app reads the pairing status
+// and can request pairing, but cannot write device records — those
+// are managed by Cloud Functions on device registration.
+//
+// Device events are also Cloud-Function-only: an app client must
+// never be able to inject a "dispensed" event that marks a dose as
+// taken. That would let a patient bypass the reminder entirely.
+// =================================================================
+
+match /pillDevices/{deviceId} {
+  allow read: if isSignedIn()
+              && (
+                isAdmin()
+                || resource.data.patientAuthUid == uid()
+                || (isStaff() && resource.data.clinicId == myClinicId())
+              );
+
+  // Only Cloud Functions write device records.
+  allow write: if false;
+}
+
+match /pillDeviceEvents/{eventId} {
+  allow read: if isSignedIn()
+              && (
+                isAdmin()
+                || resource.data.patientAuthUid == uid()
+              );
+
+  // Only the HTTP gateway Cloud Function writes events (which uses
+  // the admin SDK, bypassing these rules). The app must never write
+  // here — see comment on /pillDevices.
+  allow write: if false;
+}
+
+// =================================================================
+// SUBSCRIPTIONS
+//
+// One doc per (entityType, entityId, planType). Admin sets amount
+// + cycle + period end per entity (case-to-case). Owners/chemists
+// read their own doc; admin reads/writes all. Payment webhook
+// writes go through Admin SDK (Cloud Function) which bypasses
+// these rules.
+// =================================================================
+match /subscriptions/{docId} {
+  // Admin: full read/write on every subscription doc.
+  allow read, write: if isSignedIn() && isAdmin();
+
+  // Owner / receptionist (clinic or lab): read own entity's doc.
+  allow read: if isSignedIn()
+    && myClinicId() != null
+    && resource.data.entityId == myClinicId();
+
+  // Chemist: read own entity's doc via linkedChemistDocId.
+  allow read: if isSignedIn()
+    && userDocExists()
+    && ('linkedChemistDocId' in userData().keys())
+    && userData()['linkedChemistDocId'] == resource.data.entityId;
+
+  // No client-side create / update / delete by anyone except admin.
+  // Owner renewals must go through Cloud Function → webhook → Admin SDK.
+}
+
+match /subscriptionPricing/{planId} {
+  allow read, write: if request.auth != null
+    && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+}
+
+match /pillGuardWaitlist/{entryId} {
+  // Any signed-in user can create their own waitlist entry.
+  allow create: if request.auth != null
+    && request.resource.data.patientAuthUid == request.auth.uid
+    && request.resource.data.consentToContact == true;
+
+  // Users can read their own entry (to show "You're on the list").
+  allow read: if request.auth != null
+    && resource.data.patientAuthUid == request.auth.uid;
+
+  // Only clinic/admin roles can read the full list or update status.
+  allow read, update, delete: if request.auth != null
+    && request.auth.token.role in ['admin', 'clinic', 'receptionist'];
+}
+    // =================================================================
+    // FALLBACK
+    // =================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
